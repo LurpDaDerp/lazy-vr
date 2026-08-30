@@ -29,19 +29,70 @@ pip install -r server/requirements.txt
 python server/app.py                    # http://127.0.0.1:8360/
 ```
 
-Or as a container, which is also how you host it:
+Or as a container:
 
 ```
 docker build -t lazyvr .
 docker run -p 8360:8360 lazyvr
 ```
 
-Deploy the container to anything that runs Docker — Fly.io, Railway, a VPS —
-and put HTTPS in front (the platform's ingress usually is already): browsers
-refuse the camera to an insecure page. Two hosting realities to plan for:
-every video byte a viewer watches flows **through the server**, so give it
-bandwidth; and `yt-dlp` rots as YouTube changes, so redeploy with a fresh
-one when streams stop resolving.
+## Host it
+
+The container is the whole product — page, search, proxy — and nothing in it
+refers back to any particular machine. Every visitor's webcam and gaze
+inference belong to *their* browser: the models load onto the visiting
+device and the server never sees a camera frame; it only searches YouTube
+and relays stream bytes. The server listens on `$PORT` when a platform
+injects one (else 8360) and binds `0.0.0.0` inside the container.
+
+Pick a platform — each terminates HTTPS for you, which is exactly what the
+camera needs:
+
+- **Fly.io** — `fly launch --copy-config --name <yours>`, then `fly deploy`
+  (`fly.toml` is committed).
+- **Render** — *New → Blueprint* on the repo; `render.yaml` does the rest.
+  The free plan sleeps between visits.
+- **Railway** — *Deploy from repo*; the Dockerfile is detected.
+- **Any VPS / home server** — `docker run -d --restart unless-stopped -p
+  8360:8360 lazyvr` behind Caddy or nginx for TLS — or `tailscale serve
+  --bg 8360` for a tailnet-only `https://…ts.net` URL with no reverse proxy
+  at all.
+- **Vercel** — `vercel` deploys a preview, `vercel --prod` the real thing.
+  There is no long-lived server there, so `api/index.py` (wired by
+  `vercel.json`) re-implements the API and relay as one serverless
+  function: shelves and search work the same, and the media relay serves
+  bounded chunks that the `<video>` element's own range requests string
+  together. Serverless caveats: cold starts re-resolve streams, and
+  YouTube's datacenter-IP challenge (below) applies with full force.
+
+Three hosting realities:
+
+- Every video byte a viewer watches flows **through the server**: give it
+  bandwidth — an active 4K–8K viewer pulls tens of Mbit/s.
+- `yt-dlp` rots as YouTube changes; redeploy with a fresh one when streams
+  stop resolving.
+- YouTube sometimes challenges **datacenter IPs** ("confirm you're not a
+  bot"). If shelves die on a cloud host but work from home, that is what
+  happened; a home box (or a tailnet host) does not get challenged, and
+  yt-dlp can be fed cookies as a last resort.
+
+### From another device on your tailnet
+
+```
+python server/app.py --tailscale
+```
+
+binds localhost plus this machine's Tailscale IP, so any device signed into
+your tailnet can open `http://<tailscale-ip>:8360/` — the exact URL is
+printed at startup. The LAN stays closed; only the tailnet is let in. If a
+remote device cannot connect, Windows' firewall is blocking inbound Python —
+accept the prompt it shows on first bind, or allow the port once.
+
+One catch: browsers hand the camera only to a **secure** page, and
+`http://100.x…` is not one, so a remote device can browse the library but
+cannot start gaze steering. `tailscale serve --bg 8360` is the proper fix:
+it publishes the same server at `https://<machine>.<tailnet>.ts.net/` with a
+real certificate, camera included (`tailscale serve reset` undoes it).
 
 Chrome will ask for the camera the first time you pick a video. A green dot
 appears: three seconds to settle, then hold still until the bar fills. Look
