@@ -11,6 +11,8 @@
  * body.view in, camera angles out, every frame the view moved.
  */
 
+import { bestAllowedLevel } from "./quality.js";
+
 const DEG = Math.PI / 180;
 
 export const EMBED_FOV = 75;
@@ -25,16 +27,26 @@ const REFUSALS = {
 };
 
 /* body.view (radians) -> the player's spherical properties (degrees).
- * The player's yaw is mapped to our compass heading -- the same number the
- * HUD shows -- and pitch is up-positive on both sides.  If a player build
- * ever pans mirrored, this mapping is the one line to flip. */
+ * The yaw sign was settled empirically against a live player -- the
+ * compass-heading mapping panned mirrored -- so the player's yaw takes
+ * body yaw directly.  Pitch is up-positive on both sides.  If a future
+ * player build pans mirrored again, this is the one line to flip. */
 export function sphericalFromView(view) {
   return {
-    yaw: (((-view.yaw / DEG) % 360) + 360) % 360,
+    yaw: (((view.yaw / DEG) % 360) + 360) % 360,
     pitch: Math.max(-90, Math.min(90, view.pitch / DEG)),
     roll: Math.max(-180, Math.min(180, -view.roll / DEG)),
     fov: EMBED_FOV,
   };
+}
+
+/* The iframe is sized for the display's real pixels (capped at 2x so the
+ * player's own 360 rendering keeps up -- an oversized canvas is exactly
+ * what makes camera motion choppy).  The quality *tier* is not left to the
+ * player's size heuristics at all: forceBest() pins it explicitly, which
+ * is both sharper and cheaper than impersonating a huge viewport. */
+export function overscanFor(width, height, dpr = 1) {
+  return Math.min(2, Math.max(1, dpr));
 }
 
 /* Steering is a postMessage per call; only bother when the view moved. */
@@ -73,6 +85,14 @@ export class EmbedPlayer {
     this.player = null;
     this.sent = null;
     this.handlers = {};
+    this.maxHeight = Infinity;
+    window.addEventListener("resize", () => this.fit());
+  }
+
+  /* The quality ceiling, in tier height; forceBest stays under it. */
+  capHeight(maxHeight) {
+    this.maxHeight = maxHeight || Infinity;
+    this.forceBest();
   }
 
   /* Create the player on one video.  Resolves when it is ready to obey;
@@ -83,6 +103,9 @@ export class EmbedPlayer {
     this.handlers = handlers;
     const mount = document.createElement("div");
     this.container.appendChild(mount);
+    const width = this.container.clientWidth || window.innerWidth;
+    const height = this.container.clientHeight || window.innerHeight;
+    const overscan = overscanFor(width, height, window.devicePixelRatio || 1);
     await new Promise((resolve, reject) => {
       let settled = false;
       const timer = setTimeout(() => {
@@ -91,8 +114,8 @@ export class EmbedPlayer {
       }, 15000);
       this.player = new YT.Player(mount, {
         videoId,
-        width: "100%",
-        height: "100%",
+        width: Math.round(width * overscan),
+        height: Math.round(height * overscan),
         playerVars: {
           autoplay: 1, controls: 0, rel: 0, iv_load_policy: 3,
           playsinline: 1, disablekb: 1, fs: 0, origin: location.origin,
@@ -115,11 +138,47 @@ export class EmbedPlayer {
             }
           },
           onStateChange: (event) => {
+            if (event.data === YT.PlayerState.PLAYING) this.forceBest();
             if (event.data === YT.PlayerState.ENDED && this.handlers.onEnded) this.handlers.onEnded();
           },
         },
       });
     });
+    this.fit();
+  }
+
+  /* Scale the oversized iframe down onto the window, centred, covering. */
+  fit() {
+    const iframe = this.player && typeof this.player.getIframe === "function"
+      ? this.player.getIframe() : null;
+    if (!iframe) return;
+    const width = this.container.clientWidth || window.innerWidth;
+    const height = this.container.clientHeight || window.innerHeight;
+    const innerW = parseInt(iframe.getAttribute("width"), 10) || iframe.offsetWidth || 1;
+    const innerH = parseInt(iframe.getAttribute("height"), 10) || iframe.offsetHeight || 1;
+    const scale = Math.max(width / innerW, height / innerH);
+    iframe.style.position = "absolute";
+    iframe.style.left = `${(width - innerW * scale) / 2}px`;
+    iframe.style.top = `${(height - innerH * scale) / 2}px`;
+    iframe.style.transformOrigin = "top left";
+    iframe.style.transform = `scale(${scale})`;
+  }
+
+  /* Pin the player to the best tier the display deserves.  The documented
+   * quality API has been a no-op for years, but the range form still works
+   * in current players; asserted on every PLAYING, so the downshift after
+   * a stall is undone as soon as playback resumes. */
+  forceBest() {
+    const player = this.player;
+    if (!player || typeof player.getAvailableQualityLevels !== "function") return;
+    const best = bestAllowedLevel(player.getAvailableQualityLevels(), this.maxHeight);
+    if (!best) return;
+    try {
+      if (typeof player.setPlaybackQualityRange === "function") {
+        player.setPlaybackQualityRange(best, best);
+      }
+      player.setPlaybackQuality(best);
+    } catch { /* an older player build; nothing more to be done */ }
   }
 
   steer(view) {
